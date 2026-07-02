@@ -9,6 +9,12 @@
 // Stores one AbortController per live session so C# can cancel a streaming call.
 const _abortControllers = new WeakMap();
 
+// .NET method names invoked via DotNetObjectReference — constants prevent silent typo failures.
+const ON_DOWNLOAD_PROGRESS = 'OnDownloadProgress';
+const ON_CHUNK = 'OnChunk';
+const ON_COMPLETE = 'OnComplete';
+const ON_ERROR = 'OnError';
+
 // Ensures expectedOutputs contains at least one entry with a languages array.
 // Chrome logs a warning when languages is absent; 'en' is the safe default.
 function ensureOutputLanguage(options) {
@@ -57,8 +63,10 @@ export async function createSession(optionsJson, progressCallbackRef) {
 
     if (progressCallbackRef) {
         options.monitor = (monitor) => {
-            monitor.addEventListener('downloadprogress', (e) => {
-                progressCallbackRef.invokeMethodAsync('OnDownloadProgress', e.loaded, e.total);
+            monitor.addEventListener('downloadprogress', async (e) => {
+                try {
+                    await progressCallbackRef.invokeMethodAsync(ON_DOWNLOAD_PROGRESS, e.loaded, e.total);
+                } catch { /* circuit disconnected */ }
             });
         };
     }
@@ -127,18 +135,18 @@ export async function beginStreaming(sessionRef, text, callbackRef) {
 
         for await (const chunk of stream) {
             if (chunk) {
-                await callbackRef.invokeMethodAsync('OnChunk', chunk);
+                await callbackRef.invokeMethodAsync(ON_CHUNK, chunk);
             }
         }
 
-        await callbackRef.invokeMethodAsync('OnComplete');
+        await callbackRef.invokeMethodAsync(ON_COMPLETE);
     } catch (e) {
         const errorJson = JSON.stringify({
             name:    e?.name    ?? 'Error',
             message: e?.message ?? String(e),
             code:    e?.code    ?? 0,
         });
-        await callbackRef.invokeMethodAsync('OnError', errorJson);
+        await callbackRef.invokeMethodAsync(ON_ERROR, errorJson);
     } finally {
         _abortControllers.delete(sessionRef);
     }
