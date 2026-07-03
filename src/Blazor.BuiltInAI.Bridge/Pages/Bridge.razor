@@ -1,0 +1,29 @@
+@page "/bridge"
+@rendermode InteractiveServer
+@inject IAiLanguageModelService AiService
+@inject LocalAiBridgeService BridgeService
+
+<PageTitle>AI Bridge</PageTitle>
+
+<h1>AI Bridge</h1>
+<p class="text-muted">Keep this tab open. The OpenAI-compatible API is available while this page is connected.</p>
+
+<div class="alert @this.AlertClass mb-3" role="alert">@this.Status</div>
+
+@if (this.Error is not null)
+{
+    <div class="alert alert-danger mb-3" role="alert">@this.Error</div>
+}
+
+<dl class="row">
+    <dt class="col-sm-3">State</dt>
+    <dd class="col-sm-9">@this.BridgeService.State</dd>
+    <dt class="col-sm-3">Requests served</dt>
+    <dd class="col-sm-9">@this.RequestCount</dd>
+</dl>
+
+<hr />
+<p class="text-muted small">
+    API base URL: <code>http://localhost:5200/v1</code> &nbsp;|&nbsp;
+    Model name: <code>chrome-ai</code>
+</p>
