@@ -1,4 +1,5 @@
 using Blazor.BuiltInAI.Abstractions.Tools;
+using Blazor.BuiltInAI.Models;
 
 namespace Blazor.BuiltInAI.Abstractions;
 
@@ -30,9 +31,35 @@ public interface IAiLanguageModelSession : IAsyncDisposable
     /// streaming phase performs tool routing internally and no chunks are yielded until a tool has
     /// been dispatched and the follow-up response begins. Response latency is therefore higher and
     /// the first chunk arrives later than in toolless sessions.
+    /// To supply tools per-call rather than at session creation, use the overload that accepts
+    /// an <c>IReadOnlyList&lt;AiLanguageModelTool&gt;</c> parameter.
     /// </remarks>
     IAsyncEnumerable<string> PromptStreamingAsync(
         string text,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Sends a prompt and streams the response as delta chunks, using the supplied tools for this
+    /// call only. History accumulates on this session regardless of which tools were used.
+    /// </summary>
+    /// <param name="text">The prompt text.</param>
+    /// <param name="tools">
+    /// Tools available for this call. Overrides any tools declared on <see cref="Blazor.BuiltInAI.Models.AiSessionOptions.Tools"/>
+    /// for this invocation. Must contain at least one tool.
+    /// </param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>
+    /// An async sequence of delta strings. Each chunk is NEW text only — accumulate with <c>+=</c>.
+    /// </returns>
+    /// <remarks>
+    /// Use this overload when tool definitions arrive per-request rather than being fixed at session
+    /// creation time. The routing kludge runs on a clone of this session; the clean user→assistant
+    /// exchange is appended to this session's history after the call completes.
+    /// See <c>per-call-tools-design.md</c> for full rationale.
+    /// </remarks>
+    IAsyncEnumerable<string> PromptStreamingAsync(
+        string text,
+        IReadOnlyList<AiLanguageModelTool> tools,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -40,7 +67,7 @@ public interface IAiLanguageModelSession : IAsyncDisposable
     /// </summary>
     /// <remarks>
     /// Prefer cancelling via the <see cref="CancellationToken"/> passed to
-    /// <see cref="PromptStreamingAsync"/>. Use this method when a token is unavailable —
+    /// <c>PromptStreamingAsync</c>. Use this method when a token is unavailable —
     /// for example, from a Blazor button click handler.
     /// Safe to call when no streaming is in progress — it is a no-op in that case.
     /// </remarks>
@@ -66,6 +93,15 @@ public interface IAiLanguageModelSession : IAsyncDisposable
         string text,
         IReadOnlyList<IAiToolDescriptor> tools,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Appends completed conversation turns to the session history without generating a response.
+    /// Use this to inject exchanges that happened on a cloned or temporary session so that
+    /// the persistent session's history stays coherent across requests.
+    /// </summary>
+    /// <param name="turns">The turns to append. Only "user" and "assistant" roles are accepted.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    Task AppendTurnsAsync(IList<AiInitialPrompt> turns, CancellationToken cancellationToken = default);
 
     /// <summary>Number of tokens consumed so far in this session.</summary>
     int ContextUsage { get; }

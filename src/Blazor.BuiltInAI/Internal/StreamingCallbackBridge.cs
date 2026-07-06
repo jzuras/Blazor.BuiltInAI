@@ -6,7 +6,7 @@ namespace Blazor.BuiltInAI.Internal;
 /// <summary>
 /// Receives streaming chunks from the JS <c>beginStreaming</c> callback and exposes them
 /// as a <see cref="ChannelReader{T}"/> for consumption by
-/// <see cref="Services.AiLanguageModelSession.PromptStreamingAsync"/>.
+/// <c>AiLanguageModelSession.PromptStreamingAsync</c>.
 /// </summary>
 /// <remarks>
 /// Passed to JS as a <c>DotNetObjectReference</c>. JS calls <see cref="OnChunk"/>,

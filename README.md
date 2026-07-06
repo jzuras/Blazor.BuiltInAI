@@ -146,15 +146,63 @@ var session = await AiService.CreateSessionAsync(options, progress);
 
 ## Tool Calling
 
-Chrome 148 does not yet ship the W3C native tool-calling API. This library implements a `responseConstraint`
-workaround: tool routing is handled internally via a constrained JSON prompt, and the final answer is returned
-normally. Define tools by implementing `IAiToolDescriptor`:
+Chrome 148 does not yet ship the W3C native tool-calling API. This library implements a
+`responseConstraint` workaround: routing runs internally on a cloned session, and the final
+answer is returned to the caller normally. Two patterns are available.
+
+### Streaming with tools (interactive chat)
+
+For multi-turn chat, declare tools on `AiSessionOptions`. Every call to `PromptStreamingAsync`
+then routes automatically — the call site is identical to toolless streaming:
+
+```csharp
+var session = await AiService.CreateSessionAsync(new AiSessionOptions
+{
+    InitialPrompts = [AiInitialPrompt.System("You are a helpful assistant.")],
+    Tools =
+    [
+        new AiLanguageModelTool
+        {
+            Name        = "GetWeather",
+            Description = "Returns current weather conditions for a city.",
+            InputSchema = JsonSerializer.SerializeToElement(new
+            {
+                type       = "object",
+                properties = new { city = new { type = "string" } },
+                required   = new[] { "city" }
+            }),
+            Execute = async args =>
+            {
+                var city = args.GetProperty("city").GetString()!;
+                // Replace with a real weather API call
+                return $"Sunny, 22°C in {city}";
+            }
+        }
+    ]
+});
+
+// Identical to toolless streaming — routing is invisible to the caller.
+await foreach (var chunk in session.PromptStreamingAsync("What's the weather in Paris?"))
+{
+    accumulated += chunk;
+    StateHasChanged();
+}
+```
+
+Only the clean user → answer exchange enters the session history; routing turns are never
+visible in multi-turn context. Multiple tools are supported — declare them all in the `Tools`
+list and the library routes to the appropriate one.
+
+### One-shot non-streaming dispatch
+
+For a single call where streaming and session history are not needed, implement
+`IAiToolDescriptor` and use `PromptWithToolsAsync`:
 
 ```csharp
 private sealed class WeatherTool : IAiToolDescriptor
 {
-    public string Name        => "GetWeather";
-    public string Description => "Returns current weather conditions for a city.";
+    public string Name          => "GetWeather";
+    public string Description   => "Returns current weather conditions for a city.";
     public Type   ParameterType => typeof(WeatherQuery);
 
     public Task<string> InvokeAsync(object parameters, CancellationToken cancellationToken)
@@ -168,22 +216,18 @@ private sealed class WeatherTool : IAiToolDescriptor
 private sealed record WeatherQuery(string City);
 ```
 
-Dispatch a prompt with tools:
-
 ```csharp
-var tool = new WeatherTool();
-
 var answer = await session.PromptWithToolsAsync<string>(
     "What's the weather in Paris?",
-    [tool]);
+    [new WeatherTool()]);
 
 // answer = "It is currently sunny and 22°C in Paris."
 ```
 
-Multiple tools are supported — pass them all in the array. The library routes to the appropriate tool and returns
-the model's final answer.
+Multiple tools are supported — pass them all in the array.
 
-> **Note:** The wrapper's implementation of tool calling is a workaround (AKA kludge) until the native API is available.
+> **Note:** Both patterns are workarounds (AKA kludges) until the W3C native tool-calling API
+> ships in Chrome.
 
 ---
 

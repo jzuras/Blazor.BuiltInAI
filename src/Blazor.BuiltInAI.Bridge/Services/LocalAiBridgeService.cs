@@ -58,6 +58,20 @@ internal sealed class LocalAiBridgeService
     }
 
     /// <summary>
+    /// Enqueues a session reset request and waits for the bridge to destroy and recreate
+    /// the AI session. Useful for releasing VRAM between test runs.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">Thrown when the bridge is not connected.</exception>
+    /// <exception cref="TimeoutException">Thrown when the bridge does not respond within 30 seconds.</exception>
+    internal async Task RequestSessionResetAsync(CancellationToken cancellationToken)
+    {
+        this.ThrowIfDisconnected();
+        var pending = new ResetSessionCompletion();
+        this.PendingChannel.Writer.TryWrite(pending);
+        await pending.Tcs.Task.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
+    }
+
+    /// <summary>
     /// Enqueues a streaming completion request and yields <see cref="BridgeMessage"/> instances
     /// as the bridge receives them — either <see cref="TextChunk"/> for model text or
     /// <see cref="ToolCallRequest"/> when the model selects a tool.
@@ -70,6 +84,10 @@ internal sealed class LocalAiBridgeService
         this.ThrowIfDisconnected();
         var pending = new StreamingCompletion(request);
         this.PendingChannel.Writer.TryWrite(pending);
+
+        // When the HTTP client disconnects, cancel the bridge-side generation for this request.
+        // The registration is disposed when the iterator exits (normally or via cancellation).
+        using var cancelReg = cancellationToken.Register(pending.CancelRequest);
 
         await foreach (var message in pending.Reader.ReadAllAsync(cancellationToken))
         {

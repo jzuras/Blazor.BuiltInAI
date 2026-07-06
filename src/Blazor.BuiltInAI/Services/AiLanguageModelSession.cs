@@ -91,13 +91,30 @@ internal sealed class AiLanguageModelSession : IAiLanguageModelSession
         ArgumentException.ThrowIfNullOrEmpty(text);
 
         var impl = this.Tools.Count > 0
-            ? this.PromptStreamingWithToolsAsync(text, cancellationToken)
+            ? this.PromptStreamingWithToolsAsync(text, this.Tools, cancellationToken)
             : this.PromptStreamingCoreAsync(text, cancellationToken);
 
         await foreach (var chunk in impl)
         {
             yield return chunk;
         }
+    }
+
+    /// <inheritdoc />
+    public IAsyncEnumerable<string> PromptStreamingAsync(
+        string text,
+        IReadOnlyList<AiLanguageModelTool> tools,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(this.Disposed, this);
+        ArgumentException.ThrowIfNullOrEmpty(text);
+        ArgumentNullException.ThrowIfNull(tools);
+        if (tools.Count == 0)
+        {
+            throw new ArgumentException("At least one tool is required.", nameof(tools));
+        }
+
+        return this.PromptStreamingWithToolsAsync(text, tools, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -285,9 +302,8 @@ internal sealed class AiLanguageModelSession : IAiLanguageModelSession
     #region Tool routing (kludge — remove when Chrome ships native tool calling)
 
     /// <summary>
-    /// Intercepts <see cref="PromptStreamingAsync"/> when tools are declared on the session.
-    /// Runs routing on a clone so the main session's history only ever records clean
-    /// user → assistant turns. See <c>tool-calling-plan.md</c> for the full design.
+    /// Runs tool routing on a clone of this session so the main session's history only ever
+    /// records clean user → assistant turns. See <c>tool-calling-plan.md</c> for the full design.
     /// </summary>
     [System.Diagnostics.CodeAnalysis.SuppressMessage(
         "Reliability",
@@ -295,6 +311,7 @@ internal sealed class AiLanguageModelSession : IAiLanguageModelSession
         Justification = "routingSession is disposed in the finally block of this async iterator.")]
     private async IAsyncEnumerable<string> PromptStreamingWithToolsAsync(
         string text,
+        IReadOnlyList<AiLanguageModelTool> tools,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         AiLanguageModelSession? routingSession = null;
@@ -331,7 +348,7 @@ internal sealed class AiLanguageModelSession : IAiLanguageModelSession
             }
 
             var routingResponse = routingBuffer.ToString();
-            var toolCalls = this.ParseToolCalls(routingResponse);
+            var toolCalls = ParseToolCalls(routingResponse, tools);
 
             if (toolCalls.Count > 0)
             {
@@ -420,8 +437,8 @@ internal sealed class AiLanguageModelSession : IAiLanguageModelSession
 
     /// <summary>
     /// Creates an independent copy of this session sharing the same initial configuration
-    /// but with a separate conversation history. The clone has no tools so its
-    /// <see cref="PromptStreamingAsync"/> bypasses the routing intercept.
+    /// but with a separate conversation history. The clone has no tools so the no-arg
+    /// <c>PromptStreamingAsync</c> bypasses the routing intercept.
     /// </summary>
     private async Task<AiLanguageModelSession> CloneAsync(CancellationToken cancellationToken)
     {
@@ -433,6 +450,10 @@ internal sealed class AiLanguageModelSession : IAiLanguageModelSession
             ContextWindow = this.ContextWindow,
         };
     }
+
+    /// <inheritdoc />
+    public Task AppendTurnsAsync(IList<AiInitialPrompt> turns, CancellationToken cancellationToken = default) =>
+        this.AppendAsync(turns, cancellationToken);
 
     /// <summary>
     /// Appends completed conversation turns to this session's history without generating
@@ -447,7 +468,7 @@ internal sealed class AiLanguageModelSession : IAiLanguageModelSession
 
     private sealed record ParsedToolCall(AiLanguageModelTool Tool, JsonElement Args);
 
-    private List<ParsedToolCall> ParseToolCalls(string response)
+    private static List<ParsedToolCall> ParseToolCalls(string response, IReadOnlyList<AiLanguageModelTool> tools)
     {
         var results = new List<ParsedToolCall>();
         var pos = 0;
@@ -473,7 +494,7 @@ internal sealed class AiLanguageModelSession : IAiLanguageModelSession
                 if (root.TryGetProperty("tool", out var toolEl))
                 {
                     var toolName = toolEl.GetString();
-                    var tool = this.Tools.FirstOrDefault(t => t.Name == toolName);
+                    var tool = tools.FirstOrDefault(t => t.Name == toolName);
                     if (tool is not null)
                     {
                         // Strip the "tool" key so Execute receives only the parameter fields.

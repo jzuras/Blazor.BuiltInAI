@@ -23,6 +23,9 @@ partial class Bridge : IAsyncDisposable
 {
     #region State
 
+    // Set to true to log bridge routing decisions per request — disabled by default to reduce noise.
+    private static readonly bool LogRequests = false;
+
     private IAiLanguageModelSession? Session { get; set; }
     private CancellationTokenSource Cts { get; set; } = new();
     private Task PumpTask { get; set; } = Task.CompletedTask;
@@ -127,6 +130,10 @@ partial class Bridge : IAsyncDisposable
 
                 switch (pending)
                 {
+                    case ResetSessionCompletion rsc:
+                        await this.RecreateSessionAsync(cancellationToken);
+                        rsc.Tcs.TrySetResult(string.Empty);
+                        break;
                     case NonStreamingCompletion nsc:
                         await this.HandleNonStreamingAsync(nsc, cancellationToken);
                         break;
@@ -200,9 +207,29 @@ partial class Bridge : IAsyncDisposable
         StreamingCompletion pending,
         CancellationToken cancellationToken)
     {
+        // Link the bridge shutdown token with the per-request HTTP-disconnect token so that
+        // either signal stops generation. The linked token is passed into all AI calls.
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, pending.RequestCancelled);
+
         if (pending.Request.Tools is { Count: > 0 })
         {
-            await this.HandleToolStreamingAsync(pending, cancellationToken);
+            if (LogRequests)
+            {
+                var toolNames = string.Join(", ", pending.Request.Tools.Select(t => t.Function.Name));
+                Console.WriteLine($"[Bridge] TOOL path — {pending.Request.Tools.Count} tool(s): [{toolNames}], persistent session");
+            }
+            try
+            {
+                await this.HandleToolStreamingAsync(pending, linked.Token);
+            }
+            catch (OperationCanceledException) when (
+                pending.RequestCancelled.IsCancellationRequested &&
+                !cancellationToken.IsCancellationRequested)
+            {
+                // HTTP client disconnected during tool streaming — stop cleanly, keep pump alive.
+                if (LogRequests) { Console.WriteLine("[Bridge] Client disconnected — stopped tool generation."); }
+            }
             return;
         }
 
@@ -216,15 +243,30 @@ partial class Bridge : IAsyncDisposable
         try
         {
             var prompt = ExtractLastUserMessage(pending.Request);
-            await foreach (var chunk in this.Session.PromptStreamingAsync(prompt, cancellationToken))
+            if (LogRequests)
+            {
+                Console.WriteLine($"[Bridge] REGULAR path — persistent session, ctx={this.Session.ContextUsage}/{this.Session.ContextWindow}");
+                Console.WriteLine($"[Bridge] Prompt: \"{prompt}\"");
+            }
+            await foreach (var chunk in this.Session.PromptStreamingAsync(prompt, linked.Token))
             {
                 pending.Writer.TryWrite(new TextChunk(chunk));
             }
 
+            if (LogRequests) { Console.WriteLine($"[Bridge] REGULAR path done — ctx={this.Session.ContextUsage}/{this.Session.ContextWindow}"); }
             pending.Writer.TryComplete();
+        }
+        catch (OperationCanceledException) when (
+            pending.RequestCancelled.IsCancellationRequested &&
+            !cancellationToken.IsCancellationRequested)
+        {
+            // HTTP client disconnected — stop cleanly, keep pump alive.
+            if (LogRequests) { Console.WriteLine("[Bridge] Client disconnected — stopped generation."); }
+            pending.Writer.TryComplete(new OperationCanceledException());
         }
         catch (OperationCanceledException)
         {
+            // Bridge is shutting down — propagate so PumpAsync exits cleanly.
             pending.Writer.TryComplete(new OperationCanceledException());
             throw;
         }
@@ -242,15 +284,24 @@ partial class Bridge : IAsyncDisposable
     }
 
     /// <summary>
-    /// Handles a streaming request that includes tools. Creates a temporary per-request session
-    /// with the OpenAI tools mapped to <see cref="AiLanguageModelTool"/> instances whose
-    /// <see cref="AiLanguageModelTool.Execute"/> delegates emit <see cref="ToolCallRequest"/>
-    /// messages and await the client's tool result via <see cref="Services.LocalAiBridgeService"/>.
+    /// Handles a streaming request that includes tools. Maps the OpenAI tool definitions to
+    /// <see cref="AiLanguageModelTool"/> instances whose <see cref="AiLanguageModelTool.Execute"/>
+    /// delegates relay tool calls to the client and await the result via
+    /// <see cref="Services.LocalAiBridgeService"/>. Runs on the persistent session so conversation
+    /// history is preserved across requests.
     /// </summary>
     private async Task HandleToolStreamingAsync(
         StreamingCompletion pending,
         CancellationToken cancellationToken)
     {
+        if (this.Session is null)
+        {
+            pending.Writer.TryComplete(new InvalidOperationException("No AI session available."));
+            return;
+        }
+
+        var prompt = ExtractLastUserMessage(pending.Request);
+
         var mappedTools = pending.Request.Tools!.Select(t =>
         {
             var funcName = t.Function.Name;
@@ -275,9 +326,14 @@ partial class Bridge : IAsyncDisposable
                     try
                     {
                         return await tcs.Task.WaitAsync(
-                            Services.LocalAiBridgeService.ToolResultTimeout);
+                            Services.LocalAiBridgeService.ToolResultTimeout, cancellationToken);
                     }
                     catch (TimeoutException)
+                    {
+                        this.BridgeService.RemoveToolSession(callId);
+                        throw;
+                    }
+                    catch (OperationCanceledException)
                     {
                         this.BridgeService.RemoveToolSession(callId);
                         throw;
@@ -286,16 +342,9 @@ partial class Bridge : IAsyncDisposable
             };
         }).ToList();
 
-        var options = new AiSessionOptions { Tools = mappedTools };
-        IAiLanguageModelSession? toolSession = null;
-
         try
         {
-            toolSession = await this.AiService.CreateSessionAsync(
-                options, cancellationToken: cancellationToken);
-
-            var prompt = ExtractLastUserMessage(pending.Request);
-            await foreach (var chunk in toolSession.PromptStreamingAsync(prompt, cancellationToken))
+            await foreach (var chunk in this.Session.PromptStreamingAsync(prompt, mappedTools, cancellationToken))
             {
                 pending.Writer.TryWrite(new TextChunk(chunk));
             }
@@ -309,7 +358,7 @@ partial class Bridge : IAsyncDisposable
         }
         catch (AiContextOverflowException)
         {
-            // The temporary tool session overflowed — it's disposed in finally; the shared session is unaffected.
+            await this.RecreateSessionAsync(cancellationToken);
             pending.Writer.TryComplete(
                 new InvalidOperationException(
                     "Context window full — session reset. Retry your request."));
@@ -317,13 +366,6 @@ partial class Bridge : IAsyncDisposable
         catch (Exception ex)
         {
             pending.Writer.TryComplete(ex);
-        }
-        finally
-        {
-            if (toolSession is not null)
-            {
-                await SafeDisposeSessionAsync(toolSession);
-            }
         }
     }
 

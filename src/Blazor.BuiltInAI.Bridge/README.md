@@ -66,7 +66,9 @@ The API listens on:
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/v1/models` | Lists available models |
-| `POST` | `/v1/chat/completions` | Chat completion — streaming and non-streaming |
+| `POST` | `/v1/chat/completions` | Chat Completions API — streaming and non-streaming |
+| `POST` | `/v1/responses` | Responses API — streaming and non-streaming, multi-turn, tool calling |
+| `POST` | `/v1/session/reset` | Destroys and recreates the AI session, freeing VRAM |
 
 ---
 
@@ -157,7 +159,22 @@ data: [DONE]
 
 ---
 
-### 5. Tool calling
+### 5. Responses API (multi-turn)
+
+The bridge also implements the OpenAI Responses API (`POST /v1/responses`). Clients that use
+this API can send `previous_response_id` on subsequent turns for multi-turn conversations —
+the bridge ignores the ID and relies on the Prompt API session's built-in history instead.
+
+```
+curl.exe -N http://localhost:5200/v1/responses -H "Content-Type: application/json" -d "{\"model\":\"chrome-ai\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"What year is it?\"}]}],\"stream\":true}"
+```
+
+The response is a series of named SSE events (`response.created`, `response.output_text.delta`,
+`response.completed`, etc.) matching the OpenAI Responses API wire format.
+
+---
+
+### 6. Tool calling (Chat Completions)
 
 Tool calling follows the standard OpenAI two-request protocol. The first request streams
 until the model selects a tool, then closes with `finish_reason: "tool_calls"`. The client
@@ -213,9 +230,10 @@ This is a demonstration app, not a production service.
 - **Single session.** All requests share one AI session and are serialized. There is no
   concurrency or session isolation.
 - **No authentication.** Anyone with network access to port 5200 can call the API.
-- **Tool calling requires streaming.** The non-streaming path (`"stream": false`) has no tool
-  dispatch support — `tools` in the request are silently ignored and the model's raw output is
-  returned as plain text. Only streaming clients can use tool calling.
+- **Tool calling requires streaming (Chat Completions).** On the `/v1/chat/completions`
+  non-streaming path, `tools` in the request are silently ignored and the model's raw output
+  is returned as plain text. Only streaming clients can use tool calling on that endpoint.
+  The `/v1/responses` endpoint supports tool calling on both streaming and non-streaming paths.
 - **Context window.** The model has a fixed context window (~6,000 tokens for Gemini Nano).
   When full, the session is reset and the caller receives an error.
 

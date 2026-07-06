@@ -34,6 +34,19 @@ internal sealed class NonStreamingCompletion : PendingCompletion
 }
 
 /// <summary>
+/// A control request to destroy and recreate the AI session, freeing VRAM.
+/// Routed through the existing pump channel so it is sequenced with active requests.
+/// </summary>
+internal sealed class ResetSessionCompletion : PendingCompletion
+{
+    internal TaskCompletionSource<string> Tcs { get; } =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    internal ResetSessionCompletion()
+        : base(new ChatCompletionRequest(Model: string.Empty, Messages: [])) { }
+}
+
+/// <summary>
 /// A streaming completion whose messages are delivered via a <see cref="Channel{T}"/>
 /// as the bridge receives them. Messages are either text chunks or tool call requests.
 /// </summary>
@@ -47,6 +60,18 @@ internal sealed class StreamingCompletion : PendingCompletion
 
     /// <summary>Gets the reader — owned by the streaming endpoint handler.</summary>
     internal ChannelReader<BridgeMessage> Reader => this.OutboundChannel.Reader;
+
+    /// <summary>
+    /// Fires when the HTTP client disconnects mid-stream. Separate from the bridge-level
+    /// shutdown token — cancelling this stops only this request, not the whole bridge.
+    /// </summary>
+    private CancellationTokenSource RequestCts { get; } = new();
+
+    /// <summary>Token that fires when the HTTP client disconnects.</summary>
+    internal CancellationToken RequestCancelled => this.RequestCts.Token;
+
+    /// <summary>Called by <see cref="Services.LocalAiBridgeService"/> when the HTTP client disconnects.</summary>
+    internal void CancelRequest() => this.RequestCts.Cancel();
 
     /// <summary>Stores the request payload.</summary>
     internal StreamingCompletion(ChatCompletionRequest request) : base(request) { }
